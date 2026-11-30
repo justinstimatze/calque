@@ -236,21 +236,10 @@ type apiContentText struct {
 	Input json.RawMessage `json:"input,omitempty"`
 }
 
-func (j *Judge) callAPI(ctx context.Context, in PairInput) (Verdict, error) {
-	user := fmt.Sprintf("Shared signature: %s\n\nFunction A — %s:\n```\n%s\n```\n\nFunction B — %s:\n```\n%s\n```\n\nClassify the relationship.",
-		in.Sig, in.AKey, in.ASource, in.BKey, in.BSource)
-	blocks, err := j.complete(ctx, judgeSystem, user, 2048, verdictTool)
-	if err != nil {
-		return Verdict{}, err
-	}
-	return parseVerdict(blocks)
-}
-
-// complete is the shared /v1/messages call: system + one user turn → the response's
-// text blocks. Used by both the judge and the rewriter (the synthetic-corpus harness).
-// A non-nil tool is offered as the only way to answer. The system prompt carries
-// cache_control, so repeated judge or rewrite calls read it from the prompt cache.
-func (j *Judge) complete(ctx context.Context, system, user string, maxTokens int, tool map[string]any) ([]apiContentText, error) {
+// requestBody builds the /v1/messages body. A non-nil tool is offered as the only way
+// to answer. The system prompt carries cache_control, so repeated judge or rewrite
+// calls read it from the prompt cache.
+func (j *Judge) requestBody(system, user string, maxTokens int, tool map[string]any) map[string]any {
 	if strings.HasPrefix(j.model, "claude-") && !strings.Contains(j.model, "-4-") {
 		// 5.x tokenizer counts the same text as about 30% more tokens, and adaptive
 		// thinking draws on the same cap.
@@ -263,15 +252,31 @@ func (j *Judge) complete(ctx context.Context, system, user string, maxTokens int
 	}
 	if tool != nil {
 		body["tools"] = []map[string]any{tool}
-		if forcesTool(j.model) {
-			body["tool_choice"] = map[string]any{"type": "tool", "name": tool["name"]}
-		} else {
+		body["tool_choice"] = map[string]any{"type": "tool", "name": tool["name"]}
+		if !forcesTool(j.model) {
 			body["tool_choice"] = map[string]any{"type": "auto"}
 			body["output_config"] = map[string]any{"effort": "low"}
 			system += fmt.Sprintf("\n\nAnswer only by calling the %s tool, exactly once.", tool["name"])
 		}
 	}
 	body["system"] = []map[string]any{{"type": "text", "text": system, "cache_control": map[string]any{"type": "ephemeral"}}}
+	return body
+}
+
+func (j *Judge) callAPI(ctx context.Context, in PairInput) (Verdict, error) {
+	user := fmt.Sprintf("Shared signature: %s\n\nFunction A — %s:\n```\n%s\n```\n\nFunction B — %s:\n```\n%s\n```\n\nClassify the relationship.",
+		in.Sig, in.AKey, in.ASource, in.BKey, in.BSource)
+	blocks, err := j.complete(ctx, judgeSystem, user, 2048, verdictTool)
+	if err != nil {
+		return Verdict{}, err
+	}
+	return parseVerdict(blocks)
+}
+
+// complete is the shared /v1/messages call: system + one user turn → the response's
+// text blocks. Used by both the judge and the rewriter (the synthetic-corpus harness).
+func (j *Judge) complete(ctx context.Context, system, user string, maxTokens int, tool map[string]any) ([]apiContentText, error) {
+	body := j.requestBody(system, user, maxTokens, tool)
 	buf, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
@@ -311,7 +316,7 @@ func (j *Judge) complete(ctx context.Context, system, user string, maxTokens int
 	case "refusal":
 		return nil, fmt.Errorf("llm: model declined (stop_reason refusal)")
 	case "max_tokens":
-		return nil, fmt.Errorf("llm: response truncated at max_tokens=%d", maxTokens)
+		return nil, fmt.Errorf("llm: response truncated at max_tokens=%v", body["max_tokens"])
 	}
 	return raw.Content, nil
 }
@@ -353,14 +358,12 @@ var jsonObjRe = regexp.MustCompile(`(?s)\{.*\}`)
 // first {...} object across the text blocks, which is how a model answers when a
 // gateway drops the tool.
 func parseVerdict(blocks []apiContentText) (Verdict, error) {
-	for _, b := range blocks {
-		if b.Type == "tool_use" && b.Name == "verdict" {
-			var v Verdict
-			if err := json.Unmarshal(b.Input, &v); err != nil {
-				return Verdict{}, fmt.Errorf("judge: malformed verdict tool input %s: %w", b.Input, err)
-			}
-			return normalizeVerdict(v), nil
+	if in := verdictToolInput(blocks); in != nil {
+		var v Verdict
+		if err := json.Unmarshal(in, &v); err != nil {
+			return Verdict{}, fmt.Errorf("judge: malformed verdict tool input %s: %w", in, err)
 		}
+		return normalizeVerdict(v), nil
 	}
 	var text strings.Builder
 	for _, b := range blocks {
@@ -377,6 +380,15 @@ func parseVerdict(blocks []apiContentText) (Verdict, error) {
 		return Verdict{}, fmt.Errorf("judge: malformed verdict JSON %q: %w", m, err)
 	}
 	return normalizeVerdict(v), nil
+}
+
+func verdictToolInput(blocks []apiContentText) json.RawMessage {
+	for _, b := range blocks {
+		if b.Type == "tool_use" && b.Name == "verdict" {
+			return b.Input
+		}
+	}
+	return nil
 }
 
 func normalizeVerdict(v Verdict) Verdict {

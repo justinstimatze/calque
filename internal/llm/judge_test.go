@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -12,10 +13,15 @@ type fakeDoer struct {
 	status int
 	body   string
 	calls  int
+	sent   map[string]any
 }
 
 func (f *fakeDoer) Do(req *http.Request) (*http.Response, error) {
 	f.calls++
+	if req.Body != nil {
+		b, _ := io.ReadAll(req.Body)
+		_ = json.Unmarshal(b, &f.sent)
+	}
 	// Verify the request is shaped right while we're here.
 	if req.Header.Get("x-api-key") == "" {
 		return nil, io.ErrUnexpectedEOF
@@ -29,7 +35,7 @@ func (f *fakeDoer) Do(req *http.Request) (*http.Response, error) {
 
 func newTestJudge(t *testing.T, fd *fakeDoer) *Judge {
 	t.Helper()
-	return &Judge{model: "claude-opus-4-8", apiKey: "test-key", cacheDir: t.TempDir(), http: fd}
+	return &Judge{model: "claude-opus-5-5", apiKey: "test-key", cacheDir: t.TempDir(), http: fd}
 }
 
 const okBody = `{"content":[{"type":"text","text":"{\"class\": \"drift\", \"confidence\": \"high\", \"reason\": \"Both resolve a session's worktree.\"}"}]}`
@@ -108,10 +114,10 @@ func TestParseVerdictNoJSON(t *testing.T) {
 }
 
 func TestCacheKeyVariesByModelAndSource(t *testing.T) {
-	j := &Judge{model: "claude-opus-4-8"}
+	j := &Judge{model: "claude-opus-5-5"}
 	base := PairInput{AKey: "a", ASource: "x", BKey: "b", BSource: "y"}
 	k1 := j.cacheKey(base)
-	j2 := &Judge{model: "claude-haiku-4-5"}
+	j2 := &Judge{model: "claude-haiku-5-5"}
 	if j2.cacheKey(base) == k1 {
 		t.Error("model change should change cache key")
 	}
@@ -119,5 +125,60 @@ func TestCacheKeyVariesByModelAndSource(t *testing.T) {
 	changed.ASource = "x2"
 	if j.cacheKey(changed) == k1 {
 		t.Error("source change should change cache key")
+	}
+}
+
+const toolBody = `{"stop_reason":"tool_use","content":[{"type":"thinking","thinking":""},{"type":"tool_use","name":"verdict","input":{"class":"contracted-twin-ok","confidence":"medium","reason":"B wraps A."}}]}`
+
+func TestOpusGetsAStrictAutoToolAtLowEffort(t *testing.T) {
+	fd := &fakeDoer{status: 200, body: toolBody}
+	j := newTestJudge(t, fd)
+	v, err := j.JudgePair(context.Background(), PairInput{AKey: "a", ASource: "x", BKey: "b", BSource: "y"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Class != ClassContractedTwinOK || v.Confidence != "medium" {
+		t.Errorf("verdict from tool_use: %+v", v)
+	}
+	if tc := fd.sent["tool_choice"].(map[string]any); tc["type"] != "auto" {
+		t.Errorf("tool_choice = %v, want auto (Opus 5.5 rejects a forced tool)", tc)
+	}
+	if oc, _ := fd.sent["output_config"].(map[string]any); oc["effort"] != "low" {
+		t.Errorf("output_config = %v", fd.sent["output_config"])
+	}
+	tool := fd.sent["tools"].([]any)[0].(map[string]any)
+	if tool["strict"] != true {
+		t.Error("verdict tool should be strict")
+	}
+	sys := fd.sent["system"].([]any)[0].(map[string]any)
+	if sys["cache_control"] == nil || !strings.Contains(sys["text"].(string), "calling the verdict tool") {
+		t.Errorf("system block = %v", sys)
+	}
+}
+
+func TestHaikuKeepsTheForcedTool(t *testing.T) {
+	fd := &fakeDoer{status: 200, body: toolBody}
+	j := newTestJudge(t, fd)
+	j.model = "claude-haiku-5-5"
+	if _, err := j.JudgePair(context.Background(), PairInput{AKey: "a", ASource: "x", BKey: "b", BSource: "y"}); err != nil {
+		t.Fatal(err)
+	}
+	if tc := fd.sent["tool_choice"].(map[string]any); tc["type"] != "tool" || tc["name"] != "verdict" {
+		t.Errorf("tool_choice = %v", tc)
+	}
+	if _, ok := fd.sent["output_config"]; ok {
+		t.Error("forced tool path should not set output_config")
+	}
+}
+
+func TestRefusalIsAnErrorNotACachedVerdict(t *testing.T) {
+	fd := &fakeDoer{status: 200, body: `{"stop_reason":"refusal","content":[]}`}
+	j := newTestJudge(t, fd)
+	in := PairInput{AKey: "a", ASource: "x", BKey: "b", BSource: "y"}
+	if _, err := j.JudgePair(context.Background(), in); err == nil || !strings.Contains(err.Error(), "declined") {
+		t.Fatalf("err = %v, want a refusal error", err)
+	}
+	if _, ok := j.readCache(j.cacheKey(in)); ok {
+		t.Error("a refusal must not be cached")
 	}
 }

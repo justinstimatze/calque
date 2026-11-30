@@ -72,12 +72,26 @@ type Judge struct {
 	http     doer
 }
 
-const defaultModel = "claude-opus-4-8"
+const defaultModel = "claude-opus-5-5"
+
+// noForcedTool lists model prefixes that reject a forced tool_choice with a 400. They get
+// the verdict tool with tool_choice auto, adaptive thinking at effort low, and a system
+// line asking for the call; strict keeps the schema guarantee the forced call gave.
+var noForcedTool = []string{"claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5"}
+
+func forcesTool(model string) bool {
+	for _, p := range noForcedTool {
+		if strings.HasPrefix(model, p) {
+			return false
+		}
+	}
+	return true
+}
 
 // NewJudge builds a judge from the environment. CALQUE_API_KEY or ANTHROPIC_API_KEY
 // is required (the oracle makes paid API calls — fail loudly if absent rather than
 // silently degrade). CALQUE_JUDGE_MODEL overrides the model (set it to
-// claude-haiku-4-5 for cheap bulk judging). CALQUE_JUDGE_CACHE overrides the cache
+// claude-haiku-5-5 for cheap bulk judging). CALQUE_JUDGE_CACHE overrides the cache
 // dir (default: user cache dir / calque / judge).
 func NewJudge() (*Judge, error) {
 	key := os.Getenv("CALQUE_API_KEY")
@@ -126,7 +140,7 @@ func NewJudgeModel(model string) (*Judge, error) {
 
 // schemaVersion is bumped whenever the prompt or verdict shape changes, so old
 // cached verdicts (a different schema) are not read back.
-const schemaVersion = "v2-taxonomy"
+const schemaVersion = "v3-tool"
 
 // cacheKey hashes everything that affects the verdict: schema + model + both
 // sources. A body edit, model change, or prompt/schema bump re-judges; an
@@ -194,19 +208,38 @@ are written. Classify the pair into exactly one class:
   dispatcher that delegates to the other while adding real logic of its own (a layering
   relationship, not a duplicate). A shared shape is not a shared contract.
 
-Respond with ONLY a JSON object, no prose around it:
-{"class": "drift"|"contracted-twin-ok"|"false-alarm", "confidence": "low"|"medium"|"high", "reason": "<one sentence>"}`
+Give the verdict by calling the verdict tool: class, confidence, and a one-sentence reason.`
+
+// verdictTool is the structured-output shape of a verdict. Strict, so the class and
+// confidence come back as one of the enum values and nothing else.
+var verdictTool = map[string]any{
+	"name":        "verdict",
+	"description": "Record the classification of the function pair.",
+	"strict":      true,
+	"input_schema": map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"class":      map[string]any{"type": "string", "enum": []string{ClassDrift, ClassContractedTwinOK, ClassFalseAlarm}},
+			"confidence": map[string]any{"type": "string", "enum": []string{"low", "medium", "high"}},
+			"reason":     map[string]any{"type": "string"},
+		},
+		"required":             []string{"class", "confidence", "reason"},
+		"additionalProperties": false,
+	},
+}
 
 // apiRequest / apiResponse are the minimal /v1/messages shapes calque needs.
 type apiContentText struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+	Type  string          `json:"type"`
+	Text  string          `json:"text"`
+	Name  string          `json:"name,omitempty"`
+	Input json.RawMessage `json:"input,omitempty"`
 }
 
 func (j *Judge) callAPI(ctx context.Context, in PairInput) (Verdict, error) {
 	user := fmt.Sprintf("Shared signature: %s\n\nFunction A — %s:\n```\n%s\n```\n\nFunction B — %s:\n```\n%s\n```\n\nClassify the relationship.",
 		in.Sig, in.AKey, in.ASource, in.BKey, in.BSource)
-	blocks, err := j.complete(ctx, judgeSystem, user, 2048)
+	blocks, err := j.complete(ctx, judgeSystem, user, 2048, verdictTool)
 	if err != nil {
 		return Verdict{}, err
 	}
@@ -215,13 +248,30 @@ func (j *Judge) callAPI(ctx context.Context, in PairInput) (Verdict, error) {
 
 // complete is the shared /v1/messages call: system + one user turn → the response's
 // text blocks. Used by both the judge and the rewriter (the synthetic-corpus harness).
-func (j *Judge) complete(ctx context.Context, system, user string, maxTokens int) ([]apiContentText, error) {
+// A non-nil tool is offered as the only way to answer. The system prompt carries
+// cache_control, so repeated judge or rewrite calls read it from the prompt cache.
+func (j *Judge) complete(ctx context.Context, system, user string, maxTokens int, tool map[string]any) ([]apiContentText, error) {
+	if strings.HasPrefix(j.model, "claude-") && !strings.Contains(j.model, "-4-") {
+		// 5.x tokenizer counts the same text as about 30% more tokens, and adaptive
+		// thinking draws on the same cap.
+		maxTokens = maxTokens*13/10 + 4096
+	}
 	body := map[string]any{
 		"model":      j.model,
 		"max_tokens": maxTokens,
-		"system":     system,
 		"messages":   []map[string]any{{"role": "user", "content": user}},
 	}
+	if tool != nil {
+		body["tools"] = []map[string]any{tool}
+		if forcesTool(j.model) {
+			body["tool_choice"] = map[string]any{"type": "tool", "name": tool["name"]}
+		} else {
+			body["tool_choice"] = map[string]any{"type": "auto"}
+			body["output_config"] = map[string]any{"effort": "low"}
+			system += fmt.Sprintf("\n\nAnswer only by calling the %s tool, exactly once.", tool["name"])
+		}
+	}
+	body["system"] = []map[string]any{{"type": "text", "text": system, "cache_control": map[string]any{"type": "ephemeral"}}}
 	buf, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
@@ -240,8 +290,9 @@ func (j *Judge) complete(ctx context.Context, system, user string, maxTokens int
 	}
 	defer resp.Body.Close()
 	var raw struct {
-		Content []apiContentText `json:"content"`
-		Error   *struct {
+		Content    []apiContentText `json:"content"`
+		StopReason string           `json:"stop_reason"`
+		Error      *struct {
 			Type    string `json:"type"`
 			Message string `json:"message"`
 		} `json:"error"`
@@ -255,6 +306,12 @@ func (j *Judge) complete(ctx context.Context, system, user string, maxTokens int
 			msg = raw.Error.Message
 		}
 		return nil, fmt.Errorf("llm: API error: %s", msg)
+	}
+	switch raw.StopReason {
+	case "refusal":
+		return nil, fmt.Errorf("llm: model declined (stop_reason refusal)")
+	case "max_tokens":
+		return nil, fmt.Errorf("llm: response truncated at max_tokens=%d", maxTokens)
 	}
 	return raw.Content, nil
 }
@@ -273,7 +330,7 @@ var fenceRe = regexp.MustCompile("(?s)```[a-zA-Z]*\\n?(.*?)```")
 // function — the ground-truth Type-4 twin for the recall measurement. Strips any
 // markdown fence the model adds.
 func (j *Judge) Rewrite(ctx context.Context, source string) (string, error) {
-	blocks, err := j.complete(ctx, rewriteSystem, "```\n"+source+"\n```", 4096)
+	blocks, err := j.complete(ctx, rewriteSystem, "```\n"+source+"\n```", 4096, nil)
 	if err != nil {
 		return "", err
 	}
@@ -292,10 +349,19 @@ func (j *Judge) Rewrite(ctx context.Context, source string) (string, error) {
 
 var jsonObjRe = regexp.MustCompile(`(?s)\{.*\}`)
 
-// parseVerdict pulls the verdict JSON out of the model's text blocks. Defensive:
-// it scans for the first {...} object across all text blocks, tolerating any
-// stray prose or thinking the model emitted around it.
+// parseVerdict reads the verdict tool call. With no tool call, it falls back to the
+// first {...} object across the text blocks, which is how a model answers when a
+// gateway drops the tool.
 func parseVerdict(blocks []apiContentText) (Verdict, error) {
+	for _, b := range blocks {
+		if b.Type == "tool_use" && b.Name == "verdict" {
+			var v Verdict
+			if err := json.Unmarshal(b.Input, &v); err != nil {
+				return Verdict{}, fmt.Errorf("judge: malformed verdict tool input %s: %w", b.Input, err)
+			}
+			return normalizeVerdict(v), nil
+		}
+	}
 	var text strings.Builder
 	for _, b := range blocks {
 		if b.Type == "text" {
@@ -310,6 +376,10 @@ func parseVerdict(blocks []apiContentText) (Verdict, error) {
 	if err := json.Unmarshal([]byte(m), &v); err != nil {
 		return Verdict{}, fmt.Errorf("judge: malformed verdict JSON %q: %w", m, err)
 	}
+	return normalizeVerdict(v), nil
+}
+
+func normalizeVerdict(v Verdict) Verdict {
 	if v.Confidence == "" {
 		v.Confidence = "low"
 	}
@@ -320,5 +390,5 @@ func parseVerdict(blocks []apiContentText) (Verdict, error) {
 	default:
 		v.Class = ClassFalseAlarm
 	}
-	return v, nil
+	return v
 }

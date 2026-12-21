@@ -77,7 +77,7 @@ const defaultModel = "claude-opus-5-5"
 // noForcedTool lists model prefixes that reject a forced tool_choice with a 400. They get
 // the verdict tool with tool_choice auto, adaptive thinking at effort low, and a system
 // line asking for the call; strict keeps the schema guarantee the forced call gave.
-var noForcedTool = []string{"claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5"}
+var noForcedTool = []string{"claude-sonnet-5-6", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5"}
 
 func forcesTool(model string) bool {
 	for _, p := range noForcedTool {
